@@ -5,12 +5,17 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+)
+
+const (
+	archiveVersionV1 = 1
+	archiveVersionV2 = 2
 )
 
 // ArchiveSnapshot is the portable traffic subset embedded in one task archive.
@@ -23,22 +28,24 @@ type ArchiveSnapshot struct {
 }
 
 type ArchiveExchange struct {
-	ID          string `json:"id"`
-	TS          int64  `json:"ts"`
-	Host        string `json:"host"`
-	Method      string `json:"method"`
-	URLTemplate string `json:"url_template"`
-	URL         string `json:"url"`
-	Status      int    `json:"status"`
-	ContentType string `json:"content_type"`
-	ReqLen      int    `json:"req_len"`
-	RespLen     int    `json:"resp_len"`
-	ReqHead     string `json:"req_head"`
-	ReqBody     []byte `json:"req_body,omitempty"`
-	ReqBlob     string `json:"req_blob,omitempty"`
-	RespHead    string `json:"resp_head"`
-	RespBody    []byte `json:"resp_body,omitempty"`
-	RespBlob    string `json:"resp_blob,omitempty"`
+	ID             string  `json:"id"`
+	TS             int64   `json:"ts"`
+	Host           string  `json:"host"`
+	Method         string  `json:"method"`
+	URLTemplate    string  `json:"url_template"`
+	URL            string  `json:"url"`
+	Status         int     `json:"status"`
+	ContentType    string  `json:"content_type"`
+	ReqLen         int     `json:"req_len"`
+	RespLen        int     `json:"resp_len"`
+	ReqHead        string  `json:"req_head"`
+	ReqBody        []byte  `json:"req_body,omitempty"`
+	ReqBlob        string  `json:"req_blob,omitempty"`
+	RespHead       string  `json:"resp_head"`
+	RespBody       []byte  `json:"resp_body,omitempty"`
+	RespBlob       string  `json:"resp_blob,omitempty"`
+	Rewritten      bool    `json:"rewritten,omitempty"`
+	RewriteRuleIDs []int64 `json:"rewrite_rule_ids,omitempty"`
 }
 
 // ExportHosts writes an exact-host snapshot to dir. It holds the traffic writer
@@ -60,25 +67,37 @@ func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 		placeholders[i] = "?"
 		args[i] = host
 	}
-	rows, err := t.db.Query(`SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path
-FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,id`, args...)
+	// Keep a single cursor even with a one-connection pool. Aggregate the
+	// trace separately so multiple applied rules never duplicate large bodies.
+	// No applied rows give SQL NULL, while applied hooks alone give JSON [].
+	rows, err := t.db.Query(`SELECT e.id,e.ts,e.host,e.method,e.url_template,e.url,e.status,e.content_type,e.req_len,e.resp_len,e.path,
+  b.id IS NOT NULL, COALESCE(b.req_head,''), b.req_body, COALESCE(b.req_blob,''),
+  COALESCE(b.resp_head,''), b.resp_body, COALESCE(b.resp_blob,''),
+  (SELECT json_group_array(DISTINCT r.rule_id ORDER BY r.rule_id) FILTER (WHERE r.rule_id IS NOT NULL)
+   FROM exchange_rewrites r WHERE r.exchange_id=e.id AND r.outcome='applied' HAVING count(*)>0)
+FROM exchanges e LEFT JOIN exchange_bodies b ON b.id=e.id
+WHERE e.host IN (`+strings.Join(placeholders, ",")+`)`, args...)
 	if err != nil {
 		return 0, err
 	}
 	defer rows.Close()
-	snapshot := ArchiveSnapshot{Version: 1}
+	snapshot := ArchiveSnapshot{Version: archiveVersionV2}
 	blobs := map[string]struct{}{}
 	for rows.Next() {
 		var item ArchiveExchange
 		var legacyPath string
+		var hasBody bool
+		var ruleIDs sql.RawBytes
 		if err := rows.Scan(&item.ID, &item.TS, &item.Host, &item.Method, &item.URLTemplate,
-			&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath); err != nil {
+			&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath,
+			&hasBody, &item.ReqHead, &item.ReqBody, &item.ReqBlob,
+			&item.RespHead, &item.RespBody, &item.RespBlob, &ruleIDs); err != nil {
 			return 0, err
 		}
-		var reqBlob, respBlob sql.NullString
-		err := t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob
-FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &reqBlob, &item.RespHead, &item.RespBody, &respBlob)
-		if errors.Is(err, sql.ErrNoRows) && strings.TrimSpace(legacyPath) != "" {
+		if !hasBody {
+			if strings.TrimSpace(legacyPath) == "" {
+				return 0, sql.ErrNoRows
+			}
 			req, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "request.http"))
 			if readErr != nil && !os.IsNotExist(readErr) {
 				return 0, readErr
@@ -88,10 +107,13 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 				return 0, readErr
 			}
 			item.ReqHead, item.RespHead = string(req), string(resp)
-		} else if err != nil {
-			return 0, err
 		}
-		item.ReqBlob, item.RespBlob = reqBlob.String, respBlob.String
+		if ruleIDs != nil {
+			item.Rewritten = true
+			if err := json.Unmarshal(ruleIDs, &item.RewriteRuleIDs); err != nil {
+				return 0, err
+			}
+		}
 		for _, hash := range []string{item.ReqBlob, item.RespBlob} {
 			if hash != "" {
 				blobs[hash] = struct{}{}
@@ -102,21 +124,35 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
-	for hash := range blobs {
-		source, err := t.blobPath(hash)
-		if err != nil {
-			return 0, err
+	_ = rows.Close()
+	// Sort the materialized entries, keeping body bytes out of SQLite's sorter.
+	sort.Slice(snapshot.Exchanges, func(i, j int) bool {
+		a, b := &snapshot.Exchanges[i], &snapshot.Exchanges[j]
+		if a.TS != b.TS {
+			return a.TS < b.TS
 		}
-		data, err := os.ReadFile(source)
-		if err != nil {
-			return 0, err
+		return a.ID < b.ID
+	})
+	if len(blobs) > 0 {
+		snapshot.Blobs = make([]string, 0, len(blobs))
+		for hash := range blobs {
+			snapshot.Blobs = append(snapshot.Blobs, hash)
 		}
-		if err := os.WriteFile(filepath.Join(dir, "blobs", hash+".bin"), data, 0o600); err != nil {
-			return 0, err
+		sort.Strings(snapshot.Blobs)
+		for _, hash := range snapshot.Blobs {
+			source, err := t.blobPath(hash)
+			if err != nil {
+				return 0, err
+			}
+			data, err := os.ReadFile(source)
+			if err != nil {
+				return 0, err
+			}
+			if err := os.WriteFile(filepath.Join(dir, "blobs", hash+".bin"), data, 0o600); err != nil {
+				return 0, err
+			}
 		}
-		snapshot.Blobs = append(snapshot.Blobs, hash)
 	}
-	sort.Strings(snapshot.Blobs)
 	raw, err := json.Marshal(snapshot)
 	if err != nil {
 		return 0, err
@@ -129,6 +165,11 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 
 // ImportArchive imports only missing exchange IDs. Current hot rows always win,
 // and repeated restore attempts are safe after a partial external failure.
+// Version 1 archives carry no rewrite provenance (imported as unrewritten).
+// Version 2 archives carry per-exchange rewritten + rewrite_rule_ids and
+// reconstruct minimal applied rows in exchange_rewrites (phase='archived',
+// outcome='applied', rule_snapshot=NULL) so RewriteInfo and the rewritten list
+// filter return the same provenance without inventing a rule snapshot.
 func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	if t == nil {
 		return 0, nil
@@ -144,7 +185,7 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	if err := json.Unmarshal(raw, &snapshot); err != nil {
 		return 0, err
 	}
-	if snapshot.Version != 1 {
+	if snapshot.Version != archiveVersionV1 && snapshot.Version != archiveVersionV2 {
 		return 0, fmt.Errorf("unsupported traffic archive version %d", snapshot.Version)
 	}
 	t.wmu.Lock()
@@ -200,6 +241,11 @@ VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.Re
 				}
 			}
 		}
+		if snapshot.Version >= archiveVersionV2 && item.Rewritten {
+			if err := insertArchivedRewriteProvenance(tx, item.ID, item.RewriteRuleIDs); err != nil {
+				return imported, err
+			}
+		}
 		if t.fts {
 			var rowID int64
 			if err := tx.QueryRow(`SELECT rowid FROM exchanges WHERE id=?`, item.ID).Scan(&rowID); err != nil {
@@ -216,6 +262,42 @@ VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.Re
 		return imported, err
 	}
 	return imported, nil
+}
+
+// insertArchivedRewriteProvenance writes minimal applied rows so RewriteInfo
+// and the traffic list's rewritten flag/filter return the exact archived
+// provenance without fabricating a rule snapshot or request/response phase.
+func insertArchivedRewriteProvenance(tx *sql.Tx, exchangeID string, ruleIDs []int64) error {
+	ids := normalizeArchiveRuleIDs(ruleIDs)
+	if len(ids) == 0 {
+		_, err := tx.Exec(`INSERT INTO exchange_rewrites(exchange_id,seq,phase,rule_id,outcome,reason)
+VALUES(?,0,'archived',NULL,'applied','archived')`, exchangeID)
+		return err
+	}
+	for seq, rid := range ids {
+		if _, err := tx.Exec(`INSERT INTO exchange_rewrites(exchange_id,seq,phase,rule_id,outcome,reason)
+VALUES(?,?,'archived',?,'applied','archived')`, exchangeID, seq, rid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func normalizeArchiveRuleIDs(ids []int64) []int64 {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id > 0 {
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 func uniqueArchiveHosts(hosts []string) []string {

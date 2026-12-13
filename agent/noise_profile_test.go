@@ -41,7 +41,7 @@ func TestRenderNoiseProfileTable(t *testing.T) {
 			fmt.Sprintf("- dalfox scan: --rate-limit %d --workers %d", c.rps, c.conc),
 			fmt.Sprintf("- sqlmap: --delay=%s --threads=1", c.sql),
 			fmt.Sprintf("at least %d ms between requests", c.delay),
-			"commands launched through Bash are not paced",
+			"ARTEX paces its own WebFetch, http custom tool and enrich traffic with this profile. With traffic capture on, Bash commands that use the capture proxy (curl, wget, python-requests) are paced too, by rate and jitter; raw scanners such as nmap and commands that bypass the proxy are not. These flags remain the brake: do not rely on the proxy.",
 		} {
 			if !strings.Contains(got, want) {
 				t.Errorf("%s: missing %q in:\n%s", c.name, want, got)
@@ -51,26 +51,41 @@ func TestRenderNoiseProfileTable(t *testing.T) {
 }
 
 // The default must stay identical: with no profile the block is empty and none of
-// the four prompts that can launch Bash gains any text.
+// the prompts that can launch Bash gains any text. Pure orchestration prompts
+// (mainagent, auto) have no Bash/WebFetch and omit the scanner noise block.
 func TestPromptBuildersNoiseBlock(t *testing.T) {
 	builders := map[string]func() string{
-		"planner":   func() string { return plannerSystem("goal", "/data", "/work") },
-		"worker":    func() string { return workerSystem("", "", "/data", "/run") },
-		"mainagent": func() string { return mainAgentSystem("goal", "/data", "/work") },
-		"chat":      func() string { return chatSystem("auto", "/data", "/work") },
+		"planner": func() string { return plannerSystem("goal", "/data", "/work") },
+		"worker":  func() string { return workerSystem("", "", "/data", "/run") },
+		"pentest": func() string { return chatSystem("pentest", "/data", "/work") },
+		"chat":    func() string { return chatSystem("assistant", "/data", "/work") },
 	}
-	for _, env := range []string{"", "off"} {
-		t.Setenv("ARTEX_NOISE_PROFILE", env)
-		for name, build := range builders {
-			if got := build(); strings.Contains(got, noiseProfileHeader) {
-				t.Errorf("%s with profile %q contains the noise block", name, env)
-			}
+	orchestrators := map[string]func() string{
+		"mainagent": func() string { return mainAgentSystem("goal", "/data", "/work") },
+		"auto":      func() string { return chatSystem("auto", "/data", "/work") },
+	}
+	prev := egress.CurrentProfile()
+	t.Cleanup(func() { egress.SetProfile(prev) })
+	// The block follows the current profile, not the environment.
+	t.Setenv("ARTEX_NOISE_PROFILE", "aggressive")
+	egress.SetProfile(egress.Profile{Name: "off"})
+	for name, build := range builders {
+		if got := build(); strings.Contains(got, noiseProfileHeader) {
+			t.Errorf("%s with profile off contains the noise block", name)
 		}
 	}
-	t.Setenv("ARTEX_NOISE_PROFILE", "quiet")
-	for name, build := range builders {
-		if got := build(); !strings.Contains(got, noiseProfileHeader+"quiet") {
-			t.Errorf("%s with quiet is missing the noise block", name)
+	for _, profile := range []string{"quiet", "balanced"} {
+		egress.SetProfile(egress.Profiles[profile])
+		for name, build := range builders {
+			got := build()
+			if !strings.Contains(got, noiseProfileHeader+profile) || strings.Contains(got, noiseProfileHeader+"aggressive") {
+				t.Errorf("%s after SetProfile(%s) is missing its block or shows the env profile", name, profile)
+			}
+		}
+		for name, build := range orchestrators {
+			if got := build(); strings.Contains(got, noiseProfileHeader) {
+				t.Errorf("orchestrator %s after SetProfile(%s) should not receive scanner noise block", name, profile)
+			}
 		}
 	}
 }
